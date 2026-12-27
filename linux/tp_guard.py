@@ -604,7 +604,7 @@ class Guard(object):
         try:
             self._reinit_sysfs(level)
             ok = self._wait_back(25)
-            if not ok and level < 3:
+            if not ok and level < 2:
                 self.event("REINIT", "touchpad did not come back -> escalating to level %d" % (level + 1))
                 self._reinit_sysfs(level + 1)
                 ok = self._wait_back(25)
@@ -648,9 +648,14 @@ class Guard(object):
             self._sysfs_step(d + "/unbind", tp.i2c_client_name(), 1.0)
             self._sysfs_step(d + "/bind", tp.i2c_client_name())
         else:
+            # The controller is found through the touchpad, and the touchpad is gone while the
+            # controller is unbound: its name has to be taken down first. (Once it was looked up
+            # again after the unbind, the bind step found nothing, and the touchpad stayed dead.)
+            ctrl = find_controller()
             d = "/sys/bus/platform/drivers/" + CTRL_DRIVER
-            self._sysfs_step(d + "/unbind", find_controller(), 1.0)
-            self._sysfs_step(d + "/bind", find_controller())
+            self._sysfs_step(d + "/unbind", ctrl, 1.5)
+            self._sysfs_step(d + "/bind", ctrl)
+            self._bind_touchpad_driver()
 
     def _sysfs_step(self, path, value, pause=0.0):
         if not value:
@@ -659,6 +664,27 @@ class Guard(object):
         tp.sysfs_write(path, value)
         if pause:
             time.sleep(pause)
+
+    def _bind_touchpad_driver(self, timeout=6.0):
+        """After the controller restarted, the touchpad's driver may have failed to attach on the first
+        try (a transaction on the bus is lost while the controller wakes up): attach it by hand."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self.stop.is_set():
+            client = tp.i2c_client_name()
+            if client:
+                try:
+                    bound = os.path.realpath(os.path.join("/sys/bus/i2c/devices", client, "driver"))
+                    if os.path.basename(bound) == I2C_HID_DRIVER:
+                        return
+                except OSError:
+                    pass
+                try:
+                    tp.sysfs_write("/sys/bus/i2c/drivers/" + I2C_HID_DRIVER + "/bind", client)
+                    self.event("REINIT", "touchpad driver attached by hand: %s" % client)
+                    return
+                except OSError as e:
+                    pass
+            time.sleep(0.3)
 
     def _wait_back(self, timeout):
         deadline = time.monotonic() + timeout
@@ -827,7 +853,7 @@ def cmd_reinit(args):
     st = read_status(args.run_dir)
     level = args.level if args.level is not None else 2
     if args.level is None and time.time() - _num(st, "reinit_last", 0) < ESCALATE_WINDOW:
-        level = min(3, int(_num(st, "reinit_level", 1)) + 1)
+        level = min(2, int(_num(st, "reinit_level", 1)) + 1)      # never level 3 by a repeated key press
     if args.dry_run:
         show_plan(level)
         return 0

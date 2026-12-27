@@ -891,6 +891,23 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(tp_guard.plan_reinit(2)[0][0], "/sys/bus/i2c/drivers/i2c_hid_acpi/unbind")
         self.assertEqual(tp_guard.plan_reinit(3)[1], ("/sys/bus/platform/drivers/i2c_designware/bind", "AMDI0010:00", 0.0))
 
+    def test_controller_restart_remembers_its_name(self):
+        # The controller is looked up through the touchpad, which is gone while the controller is
+        # unbound. The bind used to look it up again, found nothing, and the touchpad stayed dead.
+        from unittest import mock
+        writes = []
+        lookups = ["AMDI0010:00", None]                 # found, then gone (as after the unbind)
+        g = tp_guard.Guard.__new__(tp_guard.Guard)
+        g.stop = threading.Event()
+        with mock.patch.object(tp_guard, "find_controller", side_effect=lambda: lookups.pop(0) if lookups else None), \
+                mock.patch.object(tp, "sysfs_write", side_effect=lambda path, value: writes.append((path, value))), \
+                mock.patch.object(tp_guard.time, "sleep"), mock.patch.object(tp_guard.Guard, "event"), \
+                mock.patch.object(tp_guard.Guard, "_bind_touchpad_driver") as attach:
+            g._reinit_sysfs(3)
+        self.assertEqual(writes, [("/sys/bus/platform/drivers/i2c_designware/unbind", "AMDI0010:00"),
+                                  ("/sys/bus/platform/drivers/i2c_designware/bind", "AMDI0010:00")])
+        attach.assert_called_once()
+
 
 class DaemonTests(unittest.TestCase):
     def test_replay_through_daemon(self):

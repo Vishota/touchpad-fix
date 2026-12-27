@@ -1,0 +1,4 @@
+#!/bin/sh
+# Append the last ~120 decoded touchpad reports to /var/log/touchpad-guard/events.log.
+# Optional argument: a note, e.g.  touchpad-dump "курсор улетел"
+exec /usr/bin/python3 -I /usr/local/lib/touchpad-guard/tp_guard.py dump "$@"

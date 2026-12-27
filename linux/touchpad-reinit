@@ -1,0 +1,7 @@
+#!/bin/sh
+# Ask touchpad-guard (the system service) to re-initialise the ELAN touchpad.
+#   touchpad-reinit          level 2; pressed again within 2 minutes: one level deeper
+#   touchpad-reinit 1|2|3    1 = hid-multitouch, 2 = i2c-hid, 3 = I2C controller
+#   --now                    do not wait for the finger to leave the touchpad
+#   --dry-run                only print the planned sysfs writes
+exec /usr/bin/python3 -I /usr/local/lib/touchpad-guard/tp_guard.py reinit "$@"

@@ -1,0 +1,25 @@
+[Unit]
+Description=Touchpad guard: raw report log, fault detector and re-init helper for the ELAN touchpad
+Documentation=file:/usr/local/lib/touchpad-guard/README.md
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# created outside the sandbox (+), so that ReadWritePaths below always finds it
+ExecStartPre=+/usr/bin/install -d -m 0755 /var/log/touchpad-guard
+ExecStart=/usr/bin/python3 -I /usr/local/lib/touchpad-guard/tp_guard.py daemon
+Restart=on-failure
+RestartSec=3
+# the command FIFO (0666) and the status file (0644) live here
+RuntimeDirectory=touchpad-guard
+RuntimeDirectoryMode=0755
+ProtectSystem=strict
+ReadWritePaths=/var/log/touchpad-guard
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

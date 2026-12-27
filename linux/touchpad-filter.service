@@ -1,0 +1,40 @@
+[Unit]
+Description=Touchpad filter: a clean virtual copy of the ELAN touchpad, without the controller's false touches
+Documentation=file:/usr/local/lib/touchpad-guard/README.md
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/touchpad-guard/tp_filter.py
+Restart=always
+RestartSec=1
+# the touchpad is on the input path: let it go ahead of ordinary work
+Nice=-10
+# the status file (0644) for touchpad-status lives here. The directory is this unit's own: a directory
+# shared with touchpad-guard.service was removed when this unit failed, and took the guard's files with it.
+RuntimeDirectory=touchpad-filter
+RuntimeDirectoryMode=0755
+# kept when the unit stops, so that "stopped" or "failed" stays readable
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

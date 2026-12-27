@@ -1,0 +1,3 @@
+#!/bin/sh
+# Counters of touchpad-guard, the last anomalies and the result of the last re-init.
+exec /usr/bin/python3 -I /usr/local/lib/touchpad-guard/tp_guard.py status "$@"

@@ -876,7 +876,7 @@ class SystemTests(unittest.TestCase):
             self.skipTest("this touchpad is not present")
 
     def test_device_discovery(self):
-        self.assertEqual(tp.hid_sys_name(), "0018:04F3:31B9.0001")
+        self.assertRegex(tp.hid_sys_name() or "", r"^0018:04F3:31B9\.\d{4}$")   # the suffix grows with every re-init
         self.assertTrue(tp.find_hidraw().startswith("/dev/hidraw"))
         self.assertTrue(tp.find_touchpad_event().startswith("/dev/input/event"))
         self.assertEqual(tp.i2c_client_name(), "i2c-ASUE140D:00")
@@ -884,9 +884,10 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(tp_guard.controller_children("AMDI0010:00"), [])
 
     def test_reinit_plan(self):
+        hid = tp.hid_sys_name()
         self.assertEqual(tp_guard.plan_reinit(1), [
-            ("/sys/bus/hid/drivers/hid-multitouch/unbind", "0018:04F3:31B9.0001", 0.5),
-            ("/sys/bus/hid/drivers/hid-multitouch/bind", "0018:04F3:31B9.0001", 0.0)])
+            ("/sys/bus/hid/drivers/hid-multitouch/unbind", hid, 0.5),
+            ("/sys/bus/hid/drivers/hid-multitouch/bind", hid, 0.0)])
         self.assertEqual(tp_guard.plan_reinit(2)[0][0], "/sys/bus/i2c/drivers/i2c_hid_acpi/unbind")
         self.assertEqual(tp_guard.plan_reinit(3)[1], ("/sys/bus/platform/drivers/i2c_designware/bind", "AMDI0010:00", 0.0))
 

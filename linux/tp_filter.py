@@ -263,7 +263,8 @@ class Filter(object):
         self.kernel_n = None               # ... and the kernel frame it completed, if any
         # frames stamped with the kernel's time / with our own, and why not: no_kernel_frame, no_syn (events
         # lost from the grabbed node), future, old
-        self.timing = dict(kernel_time=0, own_time=0, no_kernel_frame=0, no_syn=0, future=0, old=0, drops=0)
+        self.timing = dict(kernel_time=0, own_time=0, no_kernel_frame=0, no_syn=0, future=0, old=0, drops=0,
+                           late_sum=0.0, late_max=0.0, late_over_5ms=0, late_over_20ms=0, late_over_50ms=0)
 
     def log(self, text):
         if self.verbose:
@@ -280,6 +281,13 @@ class Filter(object):
         if not why:
             t = self.syn[i]
             self.timing["kernel_time"] += 1
+            # how late this frame is handled after the kernel made it (scheduling, the bus, our own work)
+            late = self.feed_t - t
+            self.timing["late_sum"] += late
+            self.timing["late_max"] = max(self.timing["late_max"], late)
+            self.timing["late_over_5ms"] += late > 0.005
+            self.timing["late_over_20ms"] += late > 0.02
+            self.timing["late_over_50ms"] += late > 0.05
         else:
             self.timing["own_time"] += 1
             self.timing[why] += 1
@@ -537,8 +545,11 @@ class Filter(object):
                     for k, v in sorted(self.state.stats.items()):
                         f.write("%s=%d\n" % (k, v))
                 f.write("reader=%s\n" % ",".join(sorted(set(self.reader))))
-                for k in ("kernel_time", "own_time", "no_kernel_frame", "no_syn", "future", "old", "drops"):
+                for k in ("kernel_time", "own_time", "no_kernel_frame", "no_syn", "future", "old", "drops",
+                          "late_over_5ms", "late_over_20ms", "late_over_50ms"):
                     f.write("%s=%d\n" % (k, self.timing[k]))
+                f.write("late_avg_ms=%.2f\nlate_max_ms=%.1f\n" % (
+                    1000.0 * self.timing["late_sum"] / max(1, self.timing["kernel_time"]), 1000.0 * self.timing["late_max"]))
             os.chmod(tmp, 0o644)
             os.rename(tmp, STATUS)
         except OSError as e:

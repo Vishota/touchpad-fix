@@ -80,6 +80,10 @@ UI_SET_PROPBIT = _IOW(_U, 110, 4)
 EVIOCGVERSION = _IOR(_E, 0x01, 4)
 EVIOCGRAB = _IOW(_E, 0x90, 4)
 EVIOCSCLOCKID = _IOW(_E, 0xA0, 4)           # a value too: the clock the events are read in
+# hidraw: HIDIOCGFEATURE / HIDIOCSFEATURE, both _IOWR: the buffer carries the report id in and out
+HIDIOCGFEATURE = lambda n: _IOC(3, _H, 0x07, n)
+HIDIOCSFEATURE = lambda n: _IOC(3, _H, 0x06, n)
+LATENCY_REPORT = 7         # feature "Latency Mode" of a Windows Precision Touchpad: 1 bit, then padding
 CLOCK_MONOTONIC = 1                         # the clock of the times uinput is given
 HIDIOCGRAWINFO = _IOR(_H, 0x03, 8)          # struct hidraw_devinfo; the kernel fills all 8 bytes, whatever the request says
 ABSINFO = struct.Struct("<6i")              # value, minimum, maximum, fuzz, flat, resolution
@@ -92,7 +96,10 @@ def ioctl(fd, request, arg=None, nbytes=0):
     if not nbytes:
         fcntl.ioctl(fd, request, arg if arg is not None else 0)
         return None
-    buf = bytearray(nbytes)
+    if isinstance(arg, (bytes, bytearray)):       # its bytes go to the kernel too (a report id to read)
+        buf = bytearray(arg)
+    else:
+        buf = bytearray(nbytes)
     fcntl.ioctl(fd, request, buf)
     return bytes(buf)
 
@@ -208,6 +215,16 @@ class Virtual(object):
             self.fd = -1
 
 
+def set_low_latency(fd, io=ioctl):
+    """The touchpad's "Latency Mode" switch (a Precision Touchpad standard feature): 0 = normal latency
+    (the controller saves power), 1 = low latency. The Windows driver sets it, the Linux one never does,
+    and the controller comes up with 0. Returns the mode read back after setting it."""
+    buf = bytearray([LATENCY_REPORT, 0, 0])
+    io(fd, HIDIOCSFEATURE(len(buf)), bytes([LATENCY_REPORT, 1, 0]))
+    got = io(fd, HIDIOCGFEATURE(len(buf)), bytearray([LATENCY_REPORT, 0, 0]), nbytes=len(buf))
+    return got[1] & 1
+
+
 def opened_by(path):
     """Command names of the processes that have this node open, by their file descriptors in /proc."""
     want = os.path.realpath(path)
@@ -263,6 +280,8 @@ class Filter(object):
         self.kernel_n = None               # ... and the kernel frame it completed, if any
         # frames stamped with the kernel's time / with our own, and why not: no_kernel_frame, no_syn (events
         # lost from the grabbed node), future, old
+        self.latency = "unset"            # the controller's latency mode, see set_low_latency()
+        self.latency_logged = None
         self.timing = dict(kernel_time=0, own_time=0, no_kernel_frame=0, no_syn=0, future=0, old=0, drops=0,
                            late_sum=0.0, late_max=0.0, late_over_5ms=0, late_over_20ms=0, late_over_50ms=0)
 
@@ -300,7 +319,7 @@ class Filter(object):
         hid_path, ev_path = tp.find_hidraw(), tp.find_touchpad_event()
         if not hid_path or not ev_path:
             return None
-        hid_fd = os.open(hid_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        hid_fd = os.open(hid_path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)   # RW: a feature report is set on it
         try:
             ev_fd = os.open(ev_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             try:
@@ -348,6 +367,7 @@ class Filter(object):
                     hid_fd, hid_path, ev_fd, ev_path = src
                     self.real_path = ev_path
                     self.log("grabbed %s, reading %s" % (ev_path, hid_path))
+                    self._low_latency(hid_fd)
                     self.pump(hid_fd, ev_fd)
                 except Stop:
                     raise
@@ -375,6 +395,17 @@ class Filter(object):
             if self.virtual is not None:
                 self.virtual.close()
             self.log("stopped: the original touchpad is in charge again")
+
+    def _low_latency(self, hid_fd):
+        """Ask the controller for its low-latency mode (it forgets it at every re-init)."""
+        try:
+            self.latency = "low" if set_low_latency(hid_fd) else "normal"
+            if self.latency != self.latency_logged:
+                self.latency_logged = self.latency
+                self.log("touchpad latency mode: %s" % self.latency)
+        except OSError as e:
+            self.latency = "error: %s" % (e.strerror or str(e))
+            self._log_error("latency mode: %s" % self.latency)
 
     def _log_error(self, text):
         """A device that keeps dying would fill the journal: repeat an error at most every 30 s."""
@@ -548,6 +579,7 @@ class Filter(object):
                 for k in ("kernel_time", "own_time", "no_kernel_frame", "no_syn", "future", "old", "drops",
                           "late_over_5ms", "late_over_20ms", "late_over_50ms"):
                     f.write("%s=%d\n" % (k, self.timing[k]))
+                f.write("latency_mode=%s\n" % self.latency)
                 f.write("late_avg_ms=%.2f\nlate_max_ms=%.1f\n" % (
                     1000.0 * self.timing["late_sum"] / max(1, self.timing["kernel_time"]), 1000.0 * self.timing["late_max"]))
             os.chmod(tmp, 0o644)

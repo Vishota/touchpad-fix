@@ -500,6 +500,43 @@ class FilterTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_ioctl_helper_passes_the_buffer_both_ways(self):
+        import fcntl
+        from unittest import mock
+        seen = []
+        def fake(fd, request, arg):
+            seen.append(arg if isinstance(arg, int) else bytes(arg))
+            if request == 0x1001:                      # a read: the kernel fills the caller's buffer
+                for i in range(len(arg)):
+                    arg[i] = 0xA0 + i
+            return 0
+        with mock.patch.object(tp_filter.fcntl, "ioctl", fake):
+            self.assertEqual(tp_filter.ioctl(0, 0x1000, b"\x07\x01\x00"), None)
+            self.assertEqual(tp_filter.ioctl(0, 0x1001, bytearray([7, 0, 0]), nbytes=3), b"\xa0\xa1\xa2")
+            self.assertEqual(tp_filter.ioctl(0, 0x1001, nbytes=2), b"\xa0\xa1")
+            self.assertEqual(tp_filter.ioctl(0, 0x1000, 5), None)
+        self.assertEqual(seen, [b"\x07\x01\x00", b"\x07\x00\x00", b"\x00\x00", 5])
+
+    def test_low_latency_is_set_and_read_back(self):
+        # The controller boots with Latency Mode 0 (normal latency). The filter sets 1 and reads it back.
+        seen = []
+        def kernel(fd, request, arg=None, nbytes=0):
+            seen.append((request, bytes(arg) if isinstance(arg, (bytes, bytearray)) else arg, nbytes))
+            if not nbytes:
+                return None
+            assert bytes(arg[:1]) == b"\x07", "the read must say which report: the buffer is sent as is"
+            mode = 1 if any(a == (tp_filter.HIDIOCSFEATURE(3), b"\x07\x01\x00", 0) for a in seen) else 0
+            return bytes([7, mode, 0])
+        self.assertEqual(tp_filter.set_low_latency(0, io=kernel), 1)
+        self.assertEqual(seen[0], (tp_filter.HIDIOCSFEATURE(3), b"\x07\x01\x00", 0))
+        self.assertEqual(seen[-1][0], tp_filter.HIDIOCGFEATURE(3))
+        self.assertEqual((tp_filter.HIDIOCSFEATURE(3) >> 30, tp_filter.HIDIOCGFEATURE(3) >> 30), (3, 3))
+        self.assertEqual(tp_filter.set_low_latency(0, io=lambda *a, **k: b"\x07\x00\x00"), 0)
+        def broken(*a, **k):
+            raise OSError(errno.EINVAL, "Invalid argument")
+        with self.assertRaises(OSError):
+            tp_filter.set_low_latency(0, io=broken)
+
     def test_who_has_the_node_open(self):
         tmp = tempfile.mkdtemp(prefix="tp-filter-test-")
         try:

@@ -824,8 +824,10 @@ def filter_state(path=None, verbose=True):
     if not verbose:
         return state, ""
     text = {
-        "running": "работает: система видит виртуальный тачпад %s вместо %s; отброшено — «зависаний» над краем %s, ложных касаний %s" % (
-            st.get("virtual") or "?", st.get("real") or "?", st.get("hover", "?"), st.get("ghosts", "?")),
+        "running": "работает: система видит виртуальный тачпад %s вместо %s; отброшено — «зависаний» над краем %s, ложных касаний %s; "
+                   "режим задержки контроллера: %s" % (
+            st.get("virtual") or "?", st.get("real") or "?", st.get("hover", "?"), st.get("ghosts", "?"),
+            {"low": "низкий", "normal": "обычный"}.get(st.get("latency_mode"), st.get("latency_mode") or "?")),
         "silent": "запущен, но молчит дольше 15 с — смотрите journalctl -u touchpad-filter",
         "stopped": "остановлен: система снова видит исходный тачпад",
         "failed": "не смог запуститься: смотрите journalctl -u touchpad-filter",

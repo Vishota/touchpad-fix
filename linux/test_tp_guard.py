@@ -563,10 +563,11 @@ class FilterTests(unittest.TestCase):
         self.assertGreater(len(reports), 1000)
         return reports
 
-    def _run_pump(self, flt, stream):
+    def _run_pump(self, flt, stream, paced=False, after=()):
         """Run Filter.pump() on the recorded stream: the reports come through a file descriptor one per
-        read, as from hidraw; stream is [(report, what the kernel queued before it, or b"")]. The whole
-        stream is sent first, so the loop runs on a backlog -- the case that matters for the timing."""
+        read, as from hidraw; stream is [(report, what the kernel queued before it, or b"")]. By default
+        the whole stream is queued first, so the loop runs on a backlog; paced sends one item at a time
+        with a pause, as the device and the kernel really deliver them."""
         import socket
         from unittest import mock
         hid_in, hid_out = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)   # keeps record boundaries
@@ -583,11 +584,25 @@ class FilterTests(unittest.TestCase):
             flt._check_sources = lambda hid_fd, ev_fd: None      # asks the real device nodes: tried below
             with open("/proc/self/comm", encoding="utf-8") as f:
                 me = f.read().strip()
-            def send():                              # a thread: the sockets hold less than the whole stream
-                for (payload, evbytes) in stream:
+
+            def send():
+                for i, (payload, evbytes) in enumerate(stream):
                     if evbytes:
                         ev_out.send(evbytes)
-                    hid_out.send(payload)
+                    if paced:
+                        frames = after.pop(0)
+                        if i % 2:                   # the kernel finishes its frame just after the report ...
+                            hid_out.send(payload)
+                            time.sleep(0.0004)
+                            if frames:
+                                ev_out.send(kernel_bytes(time.monotonic() - 0.0001, frames))
+                        else:                       # ... or, more often, before we are awake to read it
+                            if frames:
+                                ev_out.send(kernel_bytes(time.monotonic(), frames))
+                            hid_out.send(payload)
+                        time.sleep(0.001)
+                    else:
+                        hid_out.send(payload)
                 hid_out.close()
             threading.Thread(target=send, daemon=True).start()
             with mock.patch.object(tp_filter, "CHECK_EVERY_S", 0.05), mock.patch.object(tp_filter, "STATUS_EVERY_S", 0.05), \
@@ -604,7 +619,7 @@ class FilterTests(unittest.TestCase):
             return flt.virtual.written
         finally:
             holder.close()
-            for s_ in (hid_in, ev_in):
+            for s_ in (hid_in, hid_out, ev_in, ev_out):
                 s_.close()
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -627,82 +642,84 @@ class FilterTests(unittest.TestCase):
         self.assertGreaterEqual(times[0], t0)
         self.assertEqual((flt.timing["kernel_time"], flt.timing["own_time"]), (0, len(expected)))
 
-    def test_frames_keep_the_kernel_s_time(self):
-        """The same, with the kernel's events on the grabbed node: each frame must carry the time of the
-        kernel frame it was made from -- also when a backlog delivers all of them at once. With the time
-        of writing instead, a late filter hands the desktop several frames at one instant, and libinput
-        reads that as a cursor jump."""
+    def test_frames_carry_the_kernel_s_time(self):
+        """With the kernel's events on the grabbed node, a frame takes the time of the newest SYN_REPORT
+        since the previous report. The kernel only sends that SYN for frames that changed something: while a
+        finger rests still, its frames are silent, so pairing by frame number drifts (every frame then
+        carried a time further and further in the past -- libinput read the pointer as jumping)."""
         from unittest import mock
-        reports = self._recorded_stream()
-        k = tp_mt.MtState()
-        f = tp_mt.MtState(filtered=True)
-        emitted = []               # (kernel frame number or None, events)
-        f.sink = lambda events: emitted.append((n[0], events))
-        n = [None]
-        # the recorded 30 s squeezed into the last 3 s: the kernel's times are in the past, as they always are
-        first = reports[0][0]
-        span = (reports[-1][0] - first) / 1e6
-        t0 = time.monotonic() - 4.0
+        reports = self._recorded_stream()[:1500]
+        model = tp_mt.MtState(filtered=True)
+        kernel = tp_mt.MtState()                # what the kernel makes of the same reports
+        t0 = time.monotonic()
         stream = []
-        for (t_us, payload) in reports:
+        after = []                               # the kernel finishes its frame right after the report
+        for i, (t_us, payload) in enumerate(reports):
+            stream.append((payload, b""))
             out = []
-            k.sink = out.append
-            before = k.frame
-            n[0] = None
-            k.feed(tp.decode_touch(payload), t_us / 1000.0)
-            if k.frame != before:
-                n[0] = k.frame
-                stream.append((payload, kernel_bytes(t0 + 3.0 * (t_us - first) / 1e6 / span, out)))
-            else:
-                stream.append((payload, b""))
-            f.feed(tp.decode_touch(payload), t_us / 1000.0)
-        self.assertGreater(len([1 for (nf, ev) in emitted if nf is not None]), 100)
-        times = {}                 # kernel frame number -> its time on the grabbed node
-        for (payload, evbytes) in stream:
-            if evbytes:
-                sec, usec, = tp.EVDEV_KERNEL.unpack_from(evbytes)[0:2]
-                t = sec + usec * 1e-6
-                for i in range(0, len(evbytes), tp.EVDEV_KERNEL.size):
-                    if tp.EVDEV_KERNEL.unpack_from(evbytes, i)[2:4] == (0, 0):
-                        times[len(times) + 1] = t
+            kernel.sink = out.append
+            kernel.feed(tp.decode_touch(payload), t_us / 1000.0)
+            after.append(out)                    # empty unless the kernel's frame changed something
         flt = tp_filter.Filter(verbose=False)
         flt.state = tp_mt.MtState(filtered=True, sink=flt.sink)
-        flt.kstate = tp_mt.MtState()
-        # the kernel frame after 100 ms of silence (its sticky-finger timer) is not in this stream
         with mock.patch.object(tp_mt, "RELEASE_MS", 1e9):
-            written = self._run_pump(flt, stream)
-        self.assertEqual([events for (t, events) in written], [ev for (nf, ev) in emitted])
-        self.assertEqual(flt.state.stats, f.stats)
-        for ((nf, ev), (t, events)) in zip(emitted, written):
-            if nf is not None:
-                self.assertEqual(t, times[nf], "frame of kernel frame %d" % nf)
-            else:
-                self.assertGreaterEqual(t, t0 + 3.9)           # its own time, i.e. about now
-        with_kernel = len([1 for (nf, ev) in emitted if nf is not None])
-        self.assertEqual((flt.timing["kernel_time"], flt.timing["own_time"]), (with_kernel, len(emitted) - with_kernel))
-        self.assertEqual(flt.evbuf, b"")
+            written = self._run_pump(flt, stream, paced=True, after=after)
+        self.assertEqual([events for (t, events) in written], list(model_out(flt, reports)))
+        times = [t for (t, events) in written]
+        self.assertEqual(times, sorted(times), "the frame times never go backwards")
+        self.assertGreaterEqual(min(times), t0 - 0.01)
+        self.assertLessEqual(max(times), time.monotonic())
+        # the rest are frames the filter makes where the kernel's frame changed nothing (they take the moment)
+        self.assertGreater(flt.timing["kernel_time"], 0.7 * len(written))
+        self.assertLess(flt.timing["late_max"], 0.05)           # handled promptly: nothing is seconds old
+        self.assertEqual(flt.made, [])
 
     def test_kernel_events_are_parsed(self):
         flt = tp_filter.Filter(verbose=False)
-        flt.kstate = tp_mt.MtState()
         data = kernel_bytes(12.5, [[(3, 57, 1), (0, 0, 0)]]) + kernel_bytes(12.507, [[(3, 53, 10), (0, 0, 0)]])
         data = data[:len(data) - 5]                            # the last event is cut in half: it waits
         flt.take_kernel_events(data)
-        self.assertEqual(list(flt.syn), [12.5])
+        self.assertEqual((flt.syn_seq, list(flt.syn_times)), (1, [12.5]))
         flt.take_kernel_events(data[len(data) - 5:] + kernel_bytes(12.514, [[(0, 0, 0)]]))
-        self.assertEqual(list(flt.syn), [12.5, 12.507, 12.514])
-        dropped = tp.EVDEV_KERNEL.pack(13, 0, 0, 3, 0)         # SYN_DROPPED: frames were lost
+        self.assertEqual((flt.syn_seq, list(flt.syn_times)), (3, [12.5, 12.507, 12.514]))
+        dropped = tp.EVDEV_KERNEL.pack(13, 0, 0, 3, 0)         # SYN_DROPPED: only counted
         flt.take_kernel_events(dropped + kernel_bytes(13.1, [[(0, 0, 0)]]))
-        self.assertEqual((list(flt.syn), flt.syn_lost), ([], True))
-        reports = self._recorded_stream()[:6]
-        flt.state = tp_mt.MtState(filtered=True, sink=flt.sink)
-        flt.last_report = time.monotonic() - 1.0                # a pause, then the stream starts again
-        flt.handle(reports[0][1], time.monotonic())
-        self.assertEqual((list(flt.syn), flt.syn_lost, flt.syn_base), ([], False, flt.kstate.frame))
-        flt.take_kernel_events(kernel_bytes(13.2, [[(0, 0, 0)]]))
-        flt.handle(reports[1][1], time.monotonic())
-        self.assertEqual(flt.timing["kernel_time"] + flt.timing["own_time"], len(flt.pending))
-        self.assertTrue(all(t > 0 for (t, ev) in flt.pending))
+        self.assertEqual((flt.syn_seq, flt.timing["drops"]), (4, 1))
+        # stamping: a frame made during a report takes the SYN_REPORT not used yet
+        def frame_at(t):
+            flt.feed_t = t
+            flt.sink([(0, 0, 0)])
+            flt.feed_t = None
+        frame_at(1.0)
+        frame_at(1.0)
+        self.assertEqual(flt.pending, [])
+        self.assertEqual(flt.stamp(13.2), 2)                 # both frames: the newest SYN read so far
+        self.assertEqual([ev for (t, ev) in flt.pending], [[(0, 0, 0)]] * 2)   # both with SYN no. 4's time
+        self.assertAlmostEqual(flt.pending[0][0], 13.1, places=9)
+        self.assertAlmostEqual(flt.pending[1][0] - flt.pending[0][0], 1e-6, places=9)
+        flt.pending = []
+        frame_at(13.205)
+        self.assertEqual(flt.stamp(13.21), 0)                # no unused SYN: the moment itself
+        self.assertAlmostEqual(flt.pending[0][0], 13.21 - tp_filter.NOW_MARGIN_S, places=6)
+        flt.pending = []
+        flt.take_kernel_events(kernel_bytes(13.3, [[(0, 0, 0)]]))   # SYN no. 5
+        frame_at(13.25)
+        self.assertEqual(flt.stamp(13.31), 1)
+        self.assertEqual(flt.pending, [(13.3, [(0, 0, 0)])])
+        flt.pending = []
+        frame_at(13.315)
+        self.assertEqual(flt.stamp(13.32), 0)                # that SYN is used up
+        self.assertAlmostEqual(flt.pending[0][0], 13.32 - tp_filter.NOW_MARGIN_S, places=6)
+        flt.pending = []
+        flt.take_kernel_events(kernel_bytes(20.0, [[(0, 0, 0)]]))   # SYN no. 6
+        frame_at(26.5)
+        self.assertEqual(flt.stamp(26.51), 0)                # too old to be this report's frame: the moment itself
+        self.assertAlmostEqual(flt.pending[0][0], 26.51 - tp_filter.NOW_MARGIN_S, places=6)
+        self.assertEqual((flt.syn_seq, flt.syn_used), (6, 6))
+        flt.pending = []
+        flt.sink([(0, 0, 0)])                                   # outside a report: the moment itself
+        self.assertEqual(len(flt.pending), 1)
+        self.assertEqual((flt.timing["kernel_time"], flt.timing["own_time"]), (3, 4))
 
     def test_written_events_carry_their_time(self):
         r, w = os.pipe()
@@ -783,6 +800,16 @@ class FilterTests(unittest.TestCase):
                 self.assertAlmostEqual(seen, wanted, delta=0.0001)
         finally:
             virt.close()
+
+
+def model_out(flt, reports):
+    """The filtered model's frames for the reports, fed exactly as the filter feeds its own state."""
+    model = tp_mt.MtState(filtered=True)
+    frames = []
+    model.sink = frames.append
+    for (t_us, payload) in reports:
+        model.feed(tp.decode_touch(payload), t_us / 1000.0)
+    return frames
 
 
 class FakeVirtual(object):

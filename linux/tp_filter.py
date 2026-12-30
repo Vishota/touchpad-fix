@@ -46,8 +46,9 @@ EV_LED, EV_SND = 0x11, 0x12
 SYN_REPORT, SYN_DROPPED = 0x00, 0x03
 EVENT = tp.EVDEV_KERNEL                     # struct input_event: sec, usec, type, code, value
 KERNEL_TIME_MAX_AGE = 5.0                   # s; uinput refuses timestamps older than 10 s
-NOW_MARGIN_S = 0.00005                      # "now" a little behind, so that the kernel never sees the future
-SYN_KEEP = 200                              # kernel frame times kept behind the current frame
+NOW_MARGIN_S = 0.00005
+SYN_WAIT_MS = 1                             # how long a made frame waits for its SYN_REPORT                      # "now" a little behind, so that the kernel never sees the future
+SYN_KEEP = 4                                # kernel frame times kept for lookups by number
 
 
 # ---- ioctl numbers, after <linux/uinput.h>, <linux/input.h> and <linux/hidraw.h> -----------
@@ -270,19 +271,24 @@ class Filter(object):
         self.last_error = (None, 0.0)
         self.reader = []            # processes that had the virtual node open at the last look
         self.next_reader_check = 0.0
-        self.kstate = None          # the kernel's own slot logic, run along: its frame count says which kernel
-        self.syn = collections.deque()      # frame a filtered frame was made from; times of their SYN_REPORTs,
-        self.syn_base = 0                  # the time of kernel frame number syn_base + i + 1 is syn[i]
-        self.syn_lost = False              # SYN_DROPPED seen: the pairing starts again after a pause
+        # The kernel hands out a SYN_REPORT only for frames that changed something, so frames cannot be
+        # paired with it by number (they drift apart while a finger rests still -- it made every frame
+        # carry a time from the past). The kernel finishes its frame right after the report is queued
+        # on hidraw, mostly before we are awake: a frame made while handling a report takes the time of
+        # the newest SYN_REPORT read since the previous report; with none (the kernel's frame changed
+        # nothing) it takes the moment itself. Which SYN is whose: one not used yet.
+        self.made = []                     # frames made while the current report was handled: not yet stamped
+        self.last_out_t = 0.0              # time of the last frame sent: times never go backwards (see _emit)
+        self.syn_seq = 0                   # SYN_REPORTs read from the grabbed node so far
+        self.syn_used = 0                  # ... and how many of them a frame has taken as its time
+        self.syn_times = collections.deque(maxlen=SYN_KEEP)   # times of the last few: syn_times[i] is no. syn_seq - len + i
         self.evbuf = b""                   # a partially read input event
-        self.last_report = 0.0             # monotonic seconds
         self.feed_t = None                 # while a report is being fed: when it arrived
-        self.kernel_n = None               # ... and the kernel frame it completed, if any
-        # frames stamped with the kernel's time / with our own, and why not: no_kernel_frame, no_syn (events
-        # lost from the grabbed node), future, old
+        # frames stamped with the kernel's time / with our own (no_syn: the kernel's frame changed nothing,
+        # or we are late and it is already read), and how late the kernel's frames were handled
         self.latency = "unset"            # the controller's latency mode, see set_low_latency()
         self.latency_logged = None
-        self.timing = dict(kernel_time=0, own_time=0, no_kernel_frame=0, no_syn=0, future=0, old=0, drops=0,
+        self.timing = dict(kernel_time=0, own_time=0, no_syn=0, drops=0,
                            late_sum=0.0, late_max=0.0, late_over_5ms=0, late_over_20ms=0, late_over_50ms=0)
 
     def log(self, text):
@@ -290,27 +296,49 @@ class Filter(object):
             print(text, flush=True)
 
     def sink(self, events):
-        """A frame of the filtered stream. Its time is the kernel's time of the kernel frame it was made
-        from; without one (a release after silence, a kernel frame of its own) it is the moment itself."""
-        t = self.feed_t if self.feed_t is not None else time.monotonic() - NOW_MARGIN_S
-        n = self.kernel_n
-        i = n - self.syn_base - 1 if (self.feed_t is not None and n is not None) else -1
-        why = "no_kernel_frame" if i < 0 else "no_syn" if i >= len(self.syn) else \
-            "future" if self.syn[i] > self.feed_t + 0.001 else "old" if self.feed_t - self.syn[i] >= KERNEL_TIME_MAX_AGE else ""
-        if not why:
-            t = self.syn[i]
-            self.timing["kernel_time"] += 1
-            # how late this frame is handled after the kernel made it (scheduling, the bus, our own work)
-            late = self.feed_t - t
-            self.timing["late_sum"] += late
-            self.timing["late_max"] = max(self.timing["late_max"], late)
-            self.timing["late_over_5ms"] += late > 0.005
-            self.timing["late_over_20ms"] += late > 0.02
-            self.timing["late_over_50ms"] += late > 0.05
+        """A frame of the filtered stream. Made while a report is handled, it waits for that report's
+        SYN_REPORT (see stamp()); otherwise (a release after silence) it carries the moment itself."""
+        if self.feed_t is not None:
+            self.made.append(events)
         else:
+            self._emit(time.monotonic() - NOW_MARGIN_S, events)
             self.timing["own_time"] += 1
-            self.timing[why] += 1
+            self.timing["no_syn"] += 1
+
+    def _emit(self, t, events):
+        """A frame goes out with time t -- never earlier than the frame before it: the kernel's time and
+        our own differ a little, and a desktop does not expect time to run backwards."""
+        t = max(t, self.last_out_t + 1e-6)
+        self.last_out_t = t
         self.pending.append((t, events))
+
+    def stamp(self, now):
+        """Give the frames made from one report their time. Between two reports the kernel finishes no
+        frame but this report's own, so a SYN_REPORT not used yet is its (the newest one, if several);
+        it may have been read before the report itself or right after it. Without one -- the kernel's
+        frame changed nothing, or we are late and it went into a backlog -- the frames take the moment.
+        Returns how many got the kernel's time."""
+        got = 0
+        if self.made:
+            t = None
+            if self.syn_seq > self.syn_used:
+                t = self.syn_times[-1]
+                self.syn_used = self.syn_seq
+                if not 0 <= now - t < KERNEL_TIME_MAX_AGE:
+                    t = None                        # too old to be this report's frame
+            if t is not None:
+                got = len(self.made)
+                self.timing["kernel_time"] += got
+                self.timing["late_sum"] += now - t
+                self.timing["late_max"] = max(self.timing["late_max"], now - t)
+            else:
+                t = now - NOW_MARGIN_S
+                self.timing["own_time"] += len(self.made)
+                self.timing["no_syn"] += len(self.made)
+            for events in self.made:
+                self._emit(t, events)
+            self.made = []
+        return got
 
     # ---- sources --------------------------------------------------------------------------
     @staticmethod
@@ -346,7 +374,6 @@ class Filter(object):
         self.log("virtual touchpad %s: %s, %d slots" % (self.virtual.path, caps.describe(), nslots))
         self.reader = []
         self.state = tp_mt.MtState(nslots=nslots, absbits=frozenset(caps.absinfo), filtered=True, sink=self.sink)
-        self.kstate = tp_mt.MtState(nslots=nslots, absbits=frozenset(caps.absinfo))
         self.write_status("running")
         try:
             missing_logged = False
@@ -384,11 +411,10 @@ class Filter(object):
                         self.state.release_all()   # the source is gone: nothing is touching the pad
                         self.flush()
                         self.state.reset()
-                        self.kstate.reset()
-                        self.syn.clear()
-                        self.syn_base = 0
-                        self.syn_lost = False
+                        self.made = []
                         self.evbuf = b""
+                        self.last_out_t = 0.0
+                        self.syn_used = self.syn_seq
                 if not self.stop:
                     time.sleep(REOPEN_DELAY_S)
         finally:
@@ -440,6 +466,8 @@ class Filter(object):
         poller = select.poll()
         poller.register(ev_fd, select.POLLIN)      # the kernel's frame is queued before the hidraw report
         poller.register(hid_fd, select.POLLIN)     # that completed it: in that order they are read
+        self._wait_syn = select.poll()
+        self._wait_syn.register(ev_fd, select.POLLIN)
         state = self.state
         next_status = time.monotonic()
         next_check = time.monotonic() + CHECK_EVERY_S
@@ -458,17 +486,19 @@ class Filter(object):
                         # event node: take that frame's time first, so the report finds it
                         self._drain(ev_fd)
                         self.handle(data, time.monotonic())
+                        self._drain(ev_fd)          # the kernel finished its frame while we handled the report
+                        if self.made and self.syn_seq == self.syn_used:
+                            self._wait_syn.poll(SYN_WAIT_MS)   # ... or is just about to (a silent frame never will)
+                            self._drain(ev_fd)
+                        self.stamp(time.monotonic())
                     else:
-                        # the kernel's events go to us now: only their times are wanted, all of them, so
-                        # that in a backlog every frame still finds its own
+                        # the kernel's events go to us now: only their times are wanted
                         self._drain(ev_fd)
                 except OSError as e:
                     if e.errno not in (errno.EAGAIN, errno.EINTR):
                         raise
             now_ms = time.monotonic() * 1000.0
             state.expire(now_ms)
-            if self.kstate is not None:
-                self.kstate.expire(now_ms)          # the kernel's sticky-finger timer counts as a frame too
             self.flush()
             now = time.monotonic()
             if now >= next_check:
@@ -496,25 +526,8 @@ class Filter(object):
         if t is None:
             self.other += 1
             return
-        if self.syn_lost and now - self.last_report > 0.2:
-            # the stream restarted after a pause: kernel and model begin the same frame from scratch
-            self.syn_lost = False
-            self.syn.clear()
-            self.syn_base = self.kstate.frame
-        self.last_report = now
-        self.kernel_n = None
         self.feed_t = now
         try:
-            if self.kstate is not None:
-                before = self.kstate.frame
-                self.kstate.feed(t, now * 1000.0)
-                if self.kstate.frame != before:
-                    self.kernel_n = self.kstate.frame     # this report completed a kernel frame
-                    drop = self.kstate.frame - SYN_KEEP - self.syn_base
-                    while drop > 0 and self.syn:
-                        self.syn.popleft()
-                        self.syn_base += 1
-                        drop -= 1
             self.state.feed(t, now * 1000.0)
         finally:
             self.feed_t = None
@@ -533,7 +546,8 @@ class Filter(object):
             self.take_kernel_events(data)
 
     def take_kernel_events(self, data):
-        """Events read from the grabbed node: each SYN_REPORT carries the time of one kernel frame."""
+        """Events read from the grabbed node: each SYN_REPORT carries the time of one kernel frame.
+        SYN_DROPPED (the node's buffer overflowed) only counts: nothing is paired by number any more."""
         buf = self.evbuf + data
         n = len(buf) // EVENT.size
         self.evbuf = buf[n * EVENT.size:]
@@ -542,11 +556,10 @@ class Filter(object):
             if type_ != EV_SYN:
                 continue
             if code == SYN_DROPPED:
-                self.syn.clear()                 # frames were lost: which SYN is whose is not known any more
-                self.syn_lost = True
                 self.timing["drops"] += 1
-            elif code == SYN_REPORT and not self.syn_lost:
-                self.syn.append(sec + usec * 1e-6)
+            elif code == SYN_REPORT:
+                self.syn_seq += 1
+                self.syn_times.append(sec + usec * 1e-6)
 
     def flush(self):
         pending, self.pending = self.pending, []
@@ -576,8 +589,7 @@ class Filter(object):
                     for k, v in sorted(self.state.stats.items()):
                         f.write("%s=%d\n" % (k, v))
                 f.write("reader=%s\n" % ",".join(sorted(set(self.reader))))
-                for k in ("kernel_time", "own_time", "no_kernel_frame", "no_syn", "future", "old", "drops",
-                          "late_over_5ms", "late_over_20ms", "late_over_50ms"):
+                for k in ("kernel_time", "own_time", "no_syn", "drops", "late_over_5ms", "late_over_20ms", "late_over_50ms"):
                     f.write("%s=%d\n" % (k, self.timing[k]))
                 f.write("latency_mode=%s\n" % self.latency)
                 f.write("late_avg_ms=%.2f\nlate_max_ms=%.1f\n" % (
